@@ -32,22 +32,42 @@ object AlarmSoundManager {
                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusicVol, 0)
             }
 
-            // Find system alarm or ringtone sound
-            val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            // Play uniform emergency siren from raw resources across all devices
+            mediaPlayer = try {
+                MediaPlayer.create(context, R.raw.alarm_siren)?.apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    isLooping = true
+                    start()
+                }
+            } catch (_: Exception) {
+                null
+            }
 
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(context, soundUri)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                isLooping = true
-                prepare()
-                start()
+            // Fallback to system alarm sound if raw resource cannot be opened
+            if (mediaPlayer == null) {
+                val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
+                if (soundUri != null) {
+                    mediaPlayer = MediaPlayer().apply {
+                        setDataSource(context, soundUri)
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ALARM)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        )
+                        isLooping = true
+                        prepare()
+                        start()
+                    }
+                }
             }
         } catch (_: Exception) {
             // Degrades gracefully if sound cannot be played
