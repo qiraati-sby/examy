@@ -166,121 +166,24 @@ object UpdateManager {
             .setTitle("Pembaruan Aplikasi Tersedia!")
             .setMessage("Versi terbaru ${info.tagName} telah dirilis.\n\nUkuran Berkas: $sizeMb\n\nApakah Anda ingin mengunduh dan memperbarui Examy sekarang?")
             .setPositiveButton("Perbarui Sekarang") { _, _ ->
-                downloadAndInstall(activity, info)
+                openDownloadInBrowser(activity, info)
             }
             .setNegativeButton("Nanti Saja", null)
             .show()
     }
 
     /**
-     * Downloads APK from GitHub Releases and triggers system package installer.
+     * Safely opens direct APK download URL in browser without triggering high-risk package installer permissions.
      */
-    fun downloadAndInstall(activity: Activity, info: UpdateInfo) {
-        val progressDialog = ProgressDialog(activity).apply {
-            setTitle("Mengunduh Pembaruan Examy")
-            setMessage("Sedang mengunduh berkas ${info.apkFileName}...")
-            setProgressStyle(ProgressDialog.STYLE_HORIZONTAL)
-            isIndeterminate = false
-            max = 100
-            progress = 0
-            setCancelable(false)
-            show()
-        }
-
-        thread {
-            try {
-                val conn = openConnectionWithRedirects(info.apkDownloadUrl)
-                conn.connectTimeout = 15000
-                conn.readTimeout = 15000
-                conn.setRequestProperty("User-Agent", "Examy-Android-App")
-
-                val totalSize = conn.contentLength.takeIf { it > 0 } ?: info.apkSize.toInt()
-
-                // Save to app external cache directory (world-readable via FileProvider)
-                val targetDir = activity.getExternalFilesDir(null) ?: activity.cacheDir
-                val apkFile = File(targetDir, info.apkFileName)
-                if (apkFile.exists()) {
-                    apkFile.delete()
-                }
-
-                val input = conn.inputStream
-                val output = FileOutputStream(apkFile)
-
-                val buffer = ByteArray(8192)
-                var bytesRead: Int
-                var totalBytesRead = 0L
-
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
-                    totalBytesRead += bytesRead
-                    if (totalSize > 0) {
-                        val progressPct = ((totalBytesRead * 100) / totalSize).toInt().coerceIn(0, 100)
-                        Handler(Looper.getMainLooper()).post {
-                            progressDialog.progress = progressPct
-                        }
-                    }
-                }
-
-                output.flush()
-                output.close()
-                input.close()
-
-                Handler(Looper.getMainLooper()).post {
-                    if (!activity.isFinishing && !activity.isDestroyed) {
-                        progressDialog.dismiss()
-                        installApk(activity, apkFile)
-                    }
-                }
-            } catch (e: Exception) {
-                Handler(Looper.getMainLooper()).post {
-                    if (!activity.isFinishing && !activity.isDestroyed) {
-                        progressDialog.dismiss()
-                        Toast.makeText(activity, "Gagal mengunduh pembaruan: ${e.localizedMessage ?: "Koneksi terputus"}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Launches Android Package Installer using FileProvider.
-     */
-    fun installApk(activity: Activity, apkFile: File) {
-        if (!apkFile.exists() || apkFile.length() <= 0) {
-            Toast.makeText(activity, "Berkas APK pembaruan tidak valid", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        // On Android 8.0+ (Oreo), verify unknown sources permission
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (!activity.packageManager.canRequestPackageInstalls()) {
-                AlertDialog.Builder(activity)
-                    .setTitle("Izin Instalasi Diperlukan")
-                    .setMessage("Untuk memperbarui aplikasi Examy secara otomatis, izinkan instalasi dari aplikasi ini pada menu Pengaturan.")
-                    .setPositiveButton("Buka Pengaturan") { _, _ ->
-                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                            data = Uri.parse("package:${activity.packageName}")
-                        }
-                        activity.startActivity(intent)
-                    }
-                    .setNegativeButton("Batal", null)
-                    .show()
-                return
-            }
-        }
-
+    fun openDownloadInBrowser(activity: Activity, info: UpdateInfo) {
         try {
-            val authority = "${activity.packageName}.fileprovider"
-            val apkUri = FileProvider.getUriForFile(activity, authority, apkFile)
-
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(apkUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(info.apkDownloadUrl)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            activity.startActivity(installIntent)
+            activity.startActivity(intent)
+            Toast.makeText(activity, "Membuka unduhan pembaruan...", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
-            Toast.makeText(activity, "Gagal membuka installer APK: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            Toast.makeText(activity, "Gagal membuka tautan unduh: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
         }
     }
 

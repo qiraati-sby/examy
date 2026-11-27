@@ -20,9 +20,6 @@
     <!-- Prevent screen sleep during exam -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- In-App Auto Update APK installation permission -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
