@@ -1,7 +1,6 @@
 package com.examy.app
 
 import android.app.Activity
-import android.app.ProgressDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,30 +8,32 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
-import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
 /**
- * Manages in-app automatic update checking, APK downloading, and installation from GitHub Releases.
+ * Manages in-app update checking and safe browser download redirection.
  */
 object UpdateManager {
 
     private const val GITHUB_REPO = "qiraati-sby/examy"
-    private const val RELEASES_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+    private const val VERSION_JSON_URL =
+        "https://raw.githubusercontent.com/$GITHUB_REPO/main/version.json"
+    private const val RELEASES_API_URL =
+        "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+    private const val FALLBACK_APK_URL =
+        "https://github.com/$GITHUB_REPO/releases/latest/download/Examy-v3.apk"
 
     data class UpdateInfo(
+        val versionCode: Long,
         val tagName: String,
         val versionName: String,
-        val releaseName: String,
-        val changelog: String,
+        val notes: String,
         val apkDownloadUrl: String,
         val apkFileName: String,
         val apkSize: Long
@@ -40,20 +41,35 @@ object UpdateManager {
 
     fun getAppVersionName(context: Context): String {
         return try {
-            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0)
-            }
-            packageInfo.versionName ?: "1.0.2"
+            val packageInfo = getPackageInfo(context)
+            packageInfo.versionName ?: "1.0.4"
         } catch (_: Exception) {
-            "1.0.2"
+            "1.0.4"
         }
     }
 
+    fun getAppVersionCode(context: Context): Long {
+        return try {
+            PackageInfoCompat.getLongVersionCode(getPackageInfo(context))
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun getPackageInfo(context: Context) =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(0)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }
+
     /**
-     * Checks GitHub Releases for a newer version of Examy.
+     * Checks for a newer version of Examy.
+     * Uses raw version.json first (no rate limit for school Wi-Fi) with GitHub Releases API fallback.
      */
     fun checkForUpdate(activity: Activity, isManualCheck: Boolean = false) {
         if (activity.isFinishing || activity.isDestroyed) return
@@ -63,83 +79,131 @@ object UpdateManager {
         }
 
         thread {
+            val mainHandler = Handler(Looper.getMainLooper())
             try {
                 val currentVersionName = getAppVersionName(activity)
-                val conn = openConnectionWithRedirects(RELEASES_API_URL)
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                conn.setRequestProperty("User-Agent", "Examy-Android-App")
+                val currentVersionCode = getAppVersionCode(activity)
 
-                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                    val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
-                    val json = JSONObject(responseStr)
-                    val tagName = json.optString("tag_name", "").trim()
-                    val releaseName = json.optString("name", "Examy Update").trim()
-                    val body = json.optString("body", "").trim()
+                val info = fetchFromVersionManifest() ?: fetchFromReleasesApi()
 
-                    // Parse APK asset
-                    val assets = json.optJSONArray("assets")
-                    var downloadUrl = ""
-                    var apkName = "Examy-v3.apk"
-                    var apkSize = 0L
+                mainHandler.post {
+                    if (activity.isFinishing || activity.isDestroyed) return@post
 
-                    if (assets != null) {
-                        for (i in 0 until assets.length()) {
-                            val asset = assets.getJSONObject(i)
-                            val name = asset.optString("name", "")
-                            if (name.endsWith(".apk", ignoreCase = true)) {
-                                val url = asset.optString("browser_download_url", "")
-                                val size = asset.optLong("size", 0L)
-                                // Prioritize Examy-v3 or primary Examy apk
-                                if (name.contains("v3", ignoreCase = true) || name == "Examy.apk" || downloadUrl.isBlank()) {
-                                    downloadUrl = url
-                                    apkName = name
-                                    apkSize = size
-                                }
-                            }
+                    if (info == null) {
+                        if (isManualCheck) {
+                            Toast.makeText(
+                                activity,
+                                "Tidak dapat terhubung ke server pembaruan. Pastikan koneksi internet aktif.",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
+                        return@post
                     }
 
-                    val remoteVersion = tagName.removePrefix("v").trim()
+                    val remoteVersion = info.versionName.removePrefix("v").trim()
                     val localVersion = currentVersionName.removePrefix("v").trim()
-                    val isNewer = isVersionNewer(remoteVersion, localVersion)
+                    val isNewerByCode = info.versionCode > 0 && currentVersionCode > 0 && info.versionCode > currentVersionCode
+                    val isNewerByName = isVersionNewer(remoteVersion, localVersion)
 
-                    Handler(Looper.getMainLooper()).post {
-                        if (!activity.isFinishing && !activity.isDestroyed) {
-                            if (isNewer && downloadUrl.isNotBlank()) {
-                                val info = UpdateInfo(
-                                    tagName = tagName,
-                                    versionName = remoteVersion,
-                                    releaseName = releaseName,
-                                    changelog = body,
-                                    apkDownloadUrl = downloadUrl,
-                                    apkFileName = apkName,
-                                    apkSize = apkSize
-                                )
-                                showUpdatePromptDialog(activity, info)
-                            } else if (isManualCheck) {
-                                Toast.makeText(
-                                    activity,
-                                    "Aplikasi sudah menggunakan versi terbaru ($currentVersionName)",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    }
-                } else {
-                    Handler(Looper.getMainLooper()).post {
-                        if (isManualCheck && !activity.isFinishing && !activity.isDestroyed) {
-                            Toast.makeText(activity, "Gagal memeriksa pembaruan (Server: ${conn.responseCode})", Toast.LENGTH_SHORT).show()
-                        }
+                    if ((isNewerByCode || isNewerByName) && info.apkDownloadUrl.isNotBlank()) {
+                        showUpdatePromptDialog(activity, info)
+                    } else if (isManualCheck) {
+                        Toast.makeText(
+                            activity,
+                            "Aplikasi sudah menggunakan versi terbaru (v$currentVersionName)",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             } catch (_: Exception) {
-                Handler(Looper.getMainLooper()).post {
+                mainHandler.post {
                     if (isManualCheck && !activity.isFinishing && !activity.isDestroyed) {
-                        Toast.makeText(activity, "Tidak dapat terhubung ke server pembaruan", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            activity,
+                            "Tidak dapat terhubung ke server pembaruan. Pastikan koneksi internet aktif.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
+        }
+    }
+
+    private fun fetchFromVersionManifest(): UpdateInfo? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConnectionWithRedirects(VERSION_JSON_URL)
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(body)
+            val vCode = json.optLong("versionCode", 0L)
+            val vName = json.optString("versionName", "").trim()
+            val tag = json.optString("tagName", if (vName.isNotEmpty()) "v$vName" else "").trim()
+            val url = json.optString("apkDownloadUrl", FALLBACK_APK_URL).trim()
+            val fileName = json.optString("apkFileName", "Examy-v3.apk").trim()
+            val notes = json.optString("notes", "").trim()
+            if (vName.isBlank() && vCode <= 0L) return null
+            UpdateInfo(
+                versionCode = vCode,
+                tagName = tag,
+                versionName = vName,
+                notes = notes,
+                apkDownloadUrl = url,
+                apkFileName = fileName,
+                apkSize = 0L
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun fetchFromReleasesApi(): UpdateInfo? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConnectionWithRedirects(RELEASES_API_URL)
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(responseStr)
+            val tagName = json.optString("tag_name", "").trim()
+            val body = json.optString("body", "").trim()
+            val assets = json.optJSONArray("assets")
+
+            var downloadUrl = ""
+            var apkName = "Examy-v3.apk"
+            var apkSize = 0L
+
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    val name = asset.optString("name", "")
+                    if (name.endsWith(".apk", ignoreCase = true)) {
+                        val url = asset.optString("browser_download_url", "")
+                        val size = asset.optLong("size", 0L)
+                        if (name.contains("v3", ignoreCase = true) || name == "Examy.apk" || downloadUrl.isBlank()) {
+                            downloadUrl = url
+                            apkName = name
+                            apkSize = size
+                        }
+                    }
+                }
+            }
+
+            if (tagName.isBlank() || downloadUrl.isBlank()) return null
+            UpdateInfo(
+                versionCode = 0L,
+                tagName = tagName,
+                versionName = tagName.removePrefix("v").trim(),
+                notes = body,
+                apkDownloadUrl = downloadUrl,
+                apkFileName = apkName,
+                apkSize = apkSize
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -160,11 +224,22 @@ object UpdateManager {
     }
 
     private fun showUpdatePromptDialog(activity: Activity, info: UpdateInfo) {
-        val sizeMb = if (info.apkSize > 0) String.format("%.2f MB", info.apkSize.toFloat() / (1024 * 1024)) else "2.3 MB"
+        val sizeLine = if (info.apkSize > 0) {
+            "\nUkuran Berkas: ${String.format("%.2f MB", info.apkSize.toFloat() / (1024 * 1024))}"
+        } else {
+            ""
+        }
+        val notesLine = if (info.notes.isNotBlank() && !info.notes.contains("###")) {
+            "\n\nCatatan: ${info.notes}"
+        } else {
+            ""
+        }
 
         AlertDialog.Builder(activity)
             .setTitle("Pembaruan Aplikasi Tersedia!")
-            .setMessage("Versi terbaru ${info.tagName} telah dirilis.\n\nUkuran Berkas: $sizeMb\n\nApakah Anda ingin mengunduh dan memperbarui Examy sekarang?")
+            .setMessage(
+                "Versi terbaru ${info.tagName} telah tersedia.$sizeLine$notesLine\n\nApakah Anda ingin mengunduh dan memperbarui Examy sekarang?"
+            )
             .setPositiveButton("Perbarui Sekarang") { _, _ ->
                 openDownloadInBrowser(activity, info)
             }
@@ -188,34 +263,35 @@ object UpdateManager {
     }
 
     /**
-     * Follows HTTP/HTTPS redirects (e.g. GitHub 302 to AWS S3 CDN).
+     * Opens an HTTP/HTTPS connection and follows redirects safely before returning the final response.
      */
     private fun openConnectionWithRedirects(initialUrl: String): HttpURLConnection {
         var currentUrl = initialUrl
         var redirects = 0
         while (redirects < 5) {
             val url = URL(currentUrl)
-            val conn = url.openConnection() as HttpURLConnection
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 10000
-            conn.readTimeout = 10000
-            conn.setRequestProperty("User-Agent", "Examy-Android-App")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 10000
+                readTimeout = 10000
+                useCaches = false
+                setRequestProperty("User-Agent", "Examy-Android-App")
+                setRequestProperty("Accept", "application/json")
+            }
 
             val status = conn.responseCode
             if (status in 300..399) {
-                val newUrl = conn.getHeaderField("Location") ?: break
+                val location = conn.getHeaderField("Location")
                 conn.disconnect()
-                currentUrl = newUrl
+                if (location.isNullOrBlank()) {
+                    throw IllegalStateException("Redirect location missing")
+                }
+                currentUrl = URL(url, location).toString()
                 redirects++
             } else {
                 return conn
             }
         }
-        val finalUrl = URL(currentUrl)
-        val finalConn = finalUrl.openConnection() as HttpURLConnection
-        finalConn.connectTimeout = 10000
-        finalConn.readTimeout = 10000
-        finalConn.setRequestProperty("User-Agent", "Examy-Android-App")
-        return finalConn
+        throw IllegalStateException("Too many redirects")
     }
 }
