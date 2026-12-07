@@ -1,8 +1,8 @@
 {
-  "versionCode": 5,
-  "versionName": "1.0.4",
-  "tagName": "v1.0.4",
+  "versionCode": 6,
+  "versionName": "1.0.5",
+  "tagName": "v1.0.5",
   "apkFileName": "Examy-v3.apk",
   "apkDownloadUrl": "https://github.com/qiraati-sby/examy/releases/latest/download/Examy-v3.apk",
-  "notes": "Perbaikan Cek Pembaruan & pelanggaran volume < 80% langsung membunyikan sirine alarm."
+  "notes": "Pop-up wajib update (jika tidak update tidak bisa melanjutkan soal) dan pelanggaran volume < 80%."
 }

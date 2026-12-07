@@ -12,12 +12,13 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.pm.PackageInfoCompat
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
 /**
- * Manages in-app update checking and safe browser download redirection.
+ * Manages in-app update checking, mandatory update blocking, and safe browser download redirection.
  */
 object UpdateManager {
 
@@ -29,6 +30,11 @@ object UpdateManager {
     private const val FALLBACK_APK_URL =
         "https://github.com/$GITHUB_REPO/releases/latest/download/Examy-v3.apk"
 
+    private const val PREFS_NAME = "examy_update_prefs"
+    private const val KEY_PENDING_JSON = "pending_update_json"
+
+    private var activeDialogRef: WeakReference<AlertDialog>? = null
+
     data class UpdateInfo(
         val versionCode: Long,
         val tagName: String,
@@ -37,14 +43,44 @@ object UpdateManager {
         val apkDownloadUrl: String,
         val apkFileName: String,
         val apkSize: Long
-    )
+    ) {
+        fun toJson(): String {
+            return JSONObject().apply {
+                put("versionCode", versionCode)
+                put("tagName", tagName)
+                put("versionName", versionName)
+                put("notes", notes)
+                put("apkDownloadUrl", apkDownloadUrl)
+                put("apkFileName", apkFileName)
+                put("apkSize", apkSize)
+            }.toString()
+        }
+
+        companion object {
+            fun fromJson(raw: String): UpdateInfo? {
+                return try {
+                    val obj = JSONObject(raw)
+                    UpdateInfo(
+                        versionCode = obj.optLong("versionCode", 0L),
+                        tagName = obj.optString("tagName", ""),
+                        versionName = obj.optString("versionName", ""),
+                        notes = obj.optString("notes", ""),
+                        apkDownloadUrl = obj.optString("apkDownloadUrl", FALLBACK_APK_URL),
+                        apkFileName = obj.optString("apkFileName", "Examy-v3.apk"),
+                        apkSize = obj.optLong("apkSize", 0L)
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
 
     fun getAppVersionName(context: Context): String {
         return try {
-            val packageInfo = getPackageInfo(context)
-            packageInfo.versionName ?: "1.0.4"
+            getPackageInfo(context).versionName ?: "1.0.5"
         } catch (_: Exception) {
-            "1.0.4"
+            "1.0.5"
         }
     }
 
@@ -67,12 +103,51 @@ object UpdateManager {
             context.packageManager.getPackageInfo(context.packageName, 0)
         }
 
+    fun isNewerUpdate(context: Context, info: UpdateInfo): Boolean {
+        val currentCode = getAppVersionCode(context)
+        val currentName = getAppVersionName(context).removePrefix("v").trim()
+        val remoteName = info.versionName.removePrefix("v").trim()
+
+        val newerByCode = info.versionCode > 0L && currentCode > 0L && info.versionCode > currentCode
+        val newerByName = isVersionNewer(remoteName, currentName)
+        return newerByCode || newerByName
+    }
+
+    fun savePendingUpdate(context: Context, info: UpdateInfo) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PENDING_JSON, info.toJson())
+            .apply()
+    }
+
+    fun clearPendingUpdate(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_PENDING_JSON)
+            .apply()
+    }
+
+    fun getPendingUpdate(context: Context): UpdateInfo? {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_JSON, null) ?: return null
+        val info = UpdateInfo.fromJson(raw)
+        if (info == null || !isNewerUpdate(context, info)) {
+            clearPendingUpdate(context)
+            return null
+        }
+        return info
+    }
+
     /**
-     * Checks for a newer version of Examy.
-     * Uses raw version.json first (no rate limit for school Wi-Fi) with GitHub Releases API fallback.
+     * Checks for a newer version of Examy. If a newer version exists, enforces a blocking update popup.
      */
     fun checkForUpdate(activity: Activity, isManualCheck: Boolean = false) {
         if (activity.isFinishing || activity.isDestroyed) return
+
+        // Show cached mandatory update immediately if already detected earlier
+        getPendingUpdate(activity)?.let { cached ->
+            showMandatoryUpdateDialog(activity, cached)
+        }
 
         if (isManualCheck) {
             Toast.makeText(activity, "Memeriksa pembaruan rilis...", Toast.LENGTH_SHORT).show()
@@ -82,9 +157,7 @@ object UpdateManager {
             val mainHandler = Handler(Looper.getMainLooper())
             try {
                 val currentVersionName = getAppVersionName(activity)
-                val currentVersionCode = getAppVersionCode(activity)
-
-                val info = fetchFromVersionManifest() ?: fetchFromReleasesApi()
+                val info = fetchFromVersionManifest(timeoutMs = 8000) ?: fetchFromReleasesApi(timeoutMs = 8000)
 
                 mainHandler.post {
                     if (activity.isFinishing || activity.isDestroyed) return@post
@@ -100,19 +173,21 @@ object UpdateManager {
                         return@post
                     }
 
-                    val remoteVersion = info.versionName.removePrefix("v").trim()
-                    val localVersion = currentVersionName.removePrefix("v").trim()
-                    val isNewerByCode = info.versionCode > 0 && currentVersionCode > 0 && info.versionCode > currentVersionCode
-                    val isNewerByName = isVersionNewer(remoteVersion, localVersion)
-
-                    if ((isNewerByCode || isNewerByName) && info.apkDownloadUrl.isNotBlank()) {
-                        showUpdatePromptDialog(activity, info)
-                    } else if (isManualCheck) {
-                        Toast.makeText(
-                            activity,
-                            "Aplikasi sudah menggunakan versi terbaru (v$currentVersionName)",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    if (isNewerUpdate(activity, info) && info.apkDownloadUrl.isNotBlank()) {
+                        savePendingUpdate(activity, info)
+                        showMandatoryUpdateDialog(activity, info)
+                    } else {
+                        clearPendingUpdate(activity)
+                        activeDialogRef?.get()?.let { dlg ->
+                            if (dlg.isShowing) dlg.dismiss()
+                        }
+                        if (isManualCheck) {
+                            Toast.makeText(
+                                activity,
+                                "Aplikasi sudah menggunakan versi terbaru (v$currentVersionName)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -129,10 +204,43 @@ object UpdateManager {
         }
     }
 
-    private fun fetchFromVersionManifest(): UpdateInfo? {
+    /**
+     * Gatekeeper before entering or continuing into an exam.
+     * Blocks entry with a mandatory update popup if an update is required.
+     */
+    fun ensureUpToDateBeforeExam(activity: Activity, onProceed: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
+
+        val cached = getPendingUpdate(activity)
+        if (cached != null) {
+            showMandatoryUpdateDialog(activity, cached)
+            return
+        }
+
+        thread {
+            val mainHandler = Handler(Looper.getMainLooper())
+            val info = fetchFromVersionManifest(timeoutMs = 4000) ?: fetchFromReleasesApi(timeoutMs = 4000)
+
+            mainHandler.post {
+                if (activity.isFinishing || activity.isDestroyed) return@post
+
+                if (info != null && isNewerUpdate(activity, info) && info.apkDownloadUrl.isNotBlank()) {
+                    savePendingUpdate(activity, info)
+                    showMandatoryUpdateDialog(activity, info)
+                } else {
+                    if (info != null) {
+                        clearPendingUpdate(activity)
+                    }
+                    onProceed()
+                }
+            }
+        }
+    }
+
+    private fun fetchFromVersionManifest(timeoutMs: Int = 8000): UpdateInfo? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = openConnectionWithRedirects(VERSION_JSON_URL)
+            conn = openConnectionWithRedirects(VERSION_JSON_URL, timeoutMs)
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(body)
@@ -159,10 +267,10 @@ object UpdateManager {
         }
     }
 
-    private fun fetchFromReleasesApi(): UpdateInfo? {
+    private fun fetchFromReleasesApi(timeoutMs: Int = 8000): UpdateInfo? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = openConnectionWithRedirects(RELEASES_API_URL)
+            conn = openConnectionWithRedirects(RELEASES_API_URL, timeoutMs)
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
             val responseStr = conn.inputStream.bufferedReader().use { it.readText() }
             val json = JSONObject(responseStr)
@@ -223,28 +331,51 @@ object UpdateManager {
         return false
     }
 
-    private fun showUpdatePromptDialog(activity: Activity, info: UpdateInfo) {
+    /**
+     * Displays a non-dismissible mandatory update popup.
+     * Students cannot skip or continue to exam questions until they update.
+     */
+    fun showMandatoryUpdateDialog(activity: Activity, info: UpdateInfo) {
+        if (activity.isFinishing || activity.isDestroyed) return
+
+        val existing = activeDialogRef?.get()
+        if (existing != null && existing.isShowing) {
+            return
+        }
+
         val sizeLine = if (info.apkSize > 0) {
             "\nUkuran Berkas: ${String.format("%.2f MB", info.apkSize.toFloat() / (1024 * 1024))}"
         } else {
             ""
         }
         val notesLine = if (info.notes.isNotBlank() && !info.notes.contains("###")) {
-            "\n\nCatatan: ${info.notes}"
+            "\nPembaruan: ${info.notes}"
         } else {
             ""
         }
 
-        AlertDialog.Builder(activity)
-            .setTitle("Pembaruan Aplikasi Tersedia!")
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Wajib Pembaruan Aplikasi!")
             .setMessage(
-                "Versi terbaru ${info.tagName} telah tersedia.$sizeLine$notesLine\n\nApakah Anda ingin mengunduh dan memperbarui Examy sekarang?"
+                "Versi terbaru Examy (${info.tagName}) telah dirilis.$sizeLine$notesLine\n\n" +
+                    "Anda WAJIB melakukan pembaruan sekarang. Jika tidak update, Anda tidak dapat melanjutkan pengerjaan soal ujian."
             )
-            .setPositiveButton("Perbarui Sekarang") { _, _ ->
-                openDownloadInBrowser(activity, info)
+            .setCancelable(false)
+            .setPositiveButton("Update Sekarang", null)
+            .setNegativeButton("Tutup Aplikasi") { _, _ ->
+                activity.finishAffinity()
             }
-            .setNegativeButton("Nanti Saja", null)
-            .show()
+            .create()
+
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.show()
+
+        // Keep dialog open even after clicking "Update Sekarang" so student cannot bypass it
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            openDownloadInBrowser(activity, info)
+        }
+
+        activeDialogRef = WeakReference(dialog)
     }
 
     /**
@@ -265,15 +396,15 @@ object UpdateManager {
     /**
      * Opens an HTTP/HTTPS connection and follows redirects safely before returning the final response.
      */
-    private fun openConnectionWithRedirects(initialUrl: String): HttpURLConnection {
+    private fun openConnectionWithRedirects(initialUrl: String, timeoutMs: Int): HttpURLConnection {
         var currentUrl = initialUrl
         var redirects = 0
         while (redirects < 5) {
             val url = URL(currentUrl)
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
-                connectTimeout = 10000
-                readTimeout = 10000
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 useCaches = false
                 setRequestProperty("User-Agent", "Examy-Android-App")
                 setRequestProperty("Accept", "application/json")

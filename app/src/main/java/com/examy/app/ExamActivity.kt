@@ -50,6 +50,17 @@ class ExamActivity : AppCompatActivity() {
         binding = ActivityExamBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        // Guard: If a mandatory app update is pending, block entry to exam questions
+        if (UpdateManager.getPendingUpdate(this) != null) {
+            Toast.makeText(
+                this,
+                "Wajib memperbarui aplikasi Examy sebelum melanjutkan pengerjaan soal!",
+                Toast.LENGTH_LONG
+            ).show()
+            finish()
+            return
+        }
+
         // Bind hardware volume keys to media stream so volume reduction is always monitored
         volumeControlStream = AudioManager.STREAM_MUSIC
 

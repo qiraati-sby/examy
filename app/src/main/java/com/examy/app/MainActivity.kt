@@ -50,6 +50,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         applyTheme(SecurityManager.getAppTheme(this))
         updateVolumeIndicator()
+
+        // Re-check or re-enforce mandatory update if pending
+        UpdateManager.getPendingUpdate(this)?.let { pending ->
+            UpdateManager.showMandatoryUpdateDialog(this, pending)
+        }
     }
 
     private fun setupUI() {
@@ -265,56 +270,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Processes exam entry with strict volume check and token/PIN verification.
+     * Processes exam entry with mandatory update gate, strict volume check, and token/PIN verification.
      */
     private fun processExamEntry(input: String) {
         val trimmedInput = input.trim()
         if (trimmedInput.isBlank()) return
 
-        // Enforce Volume Requirement: App will not run unless volume >= 80%
-        VolumeManager.enforceVolumeRequirement(this) {
-            updateVolumeIndicator()
+        // Block proceeding to exam questions if a required update is available
+        UpdateManager.ensureUpToDateBeforeExam(this) {
+            // Enforce Volume Requirement: App will not run unless volume >= 80%
+            VolumeManager.enforceVolumeRequirement(this) {
+                updateVolumeIndicator()
 
-            // Check if input is a generated Token or JSON config
-            val configFromToken = ExamConfig.fromTokenString(trimmedInput)
-            val activeConfig = SecurityManager.getActiveExamConfig(this)
-            val historyMatch = SecurityManager.getExamHistory(this).firstOrNull {
-                it.token.equals(trimmedInput, ignoreCase = true)
-            }
-
-            val resolvedConfig = configFromToken
-                ?: (if (activeConfig != null && trimmedInput.equals(activeConfig.token, ignoreCase = true)) activeConfig else null)
-                ?: historyMatch
-
-            if (resolvedConfig != null) {
-                // Exam configuration detected: persist immediately to device storage
-                SecurityManager.saveActiveExamConfig(this, resolvedConfig)
-                // Prompt student for PIN Utama Siswa
-                showStudentConfirmDialog(resolvedConfig)
-            } else {
-                // Check if input resembles a token code (e.g. EXAM-XXXX) but is not found locally
-                if (trimmedInput.startsWith("EXAM-", ignoreCase = true) && !trimmedInput.contains(".")) {
-                    Toast.makeText(
-                        this,
-                        "Kode token '$trimmedInput' belum tersimpan di HP ini. Gunakan tombol 'Pindai QR Code' dari HP pengawas.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@enforceVolumeRequirement
+                // Check if input is a generated Token or JSON config
+                val configFromToken = ExamConfig.fromTokenString(trimmedInput)
+                val activeConfig = SecurityManager.getActiveExamConfig(this)
+                val historyMatch = SecurityManager.getExamHistory(this).firstOrNull {
+                    it.token.equals(trimmedInput, ignoreCase = true)
                 }
 
-                // Direct URL flow
-                val sanitizedUrl = sanitizeUrl(trimmedInput)
-                if (!isValidUrl(sanitizedUrl)) {
-                    Toast.makeText(this, getString(R.string.toast_invalid_url), Toast.LENGTH_SHORT).show()
-                    return@enforceVolumeRequirement
-                }
+                val resolvedConfig = configFromToken
+                    ?: (if (activeConfig != null && trimmedInput.equals(activeConfig.token, ignoreCase = true)) activeConfig else null)
+                    ?: historyMatch
 
-                // If an active config exists matching this URL, check student pin
-                if (activeConfig != null && (sanitizedUrl == activeConfig.examUrl || activeConfig.examUrl.contains(sanitizedUrl))) {
-                    showStudentConfirmDialog(activeConfig)
+                if (resolvedConfig != null) {
+                    // Exam configuration detected: persist immediately to device storage
+                    SecurityManager.saveActiveExamConfig(this, resolvedConfig)
+                    // Prompt student for PIN Utama Siswa
+                    showStudentConfirmDialog(resolvedConfig)
                 } else {
-                    // Direct exam launch with fallback default proctor and exit PINs
-                    launchDirectExam(sanitizedUrl, null)
+                    // Check if input resembles a token code (e.g. EXAM-XXXX) but is not found locally
+                    if (trimmedInput.startsWith("EXAM-", ignoreCase = true) && !trimmedInput.contains(".")) {
+                        Toast.makeText(
+                            this,
+                            "Kode token '$trimmedInput' belum tersimpan di HP ini. Gunakan tombol 'Pindai QR Code' dari HP pengawas.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@enforceVolumeRequirement
+                    }
+
+                    // Direct URL flow
+                    val sanitizedUrl = sanitizeUrl(trimmedInput)
+                    if (!isValidUrl(sanitizedUrl)) {
+                        Toast.makeText(this, getString(R.string.toast_invalid_url), Toast.LENGTH_SHORT).show()
+                        return@enforceVolumeRequirement
+                    }
+
+                    // If an active config exists matching this URL, check student pin
+                    if (activeConfig != null && (sanitizedUrl == activeConfig.examUrl || activeConfig.examUrl.contains(sanitizedUrl))) {
+                        showStudentConfirmDialog(activeConfig)
+                    } else {
+                        // Direct exam launch with fallback default proctor and exit PINs
+                        launchDirectExam(sanitizedUrl, null)
+                    }
                 }
             }
         }
