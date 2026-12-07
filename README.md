@@ -77,7 +77,9 @@ Anda dapat mengunduh file `.apk` resmi langsung ke HP Android tanpa perlu mengek
 3. **Konfirmasi &amp; PIN Siswa:** Aplikasi menampilkan ringkasan ujian (Mata pelajaran, jadwal tanggal &amp; jam, durasi). Siswa memasukkan **PIN Siswa** lalu menekan **Mulai Ujian**.
 4. **Kiosk Mode Terkunci:** Seluruh tombol navigasi, notifikasi, screenshot, dan perekam layar otomatis terkunci. Siswa mengerjakan soal dengan tenang tanpa gangguan.
 
-### 3. Penanganan Pelanggaran (Grace Period &amp; Sirene Keras)
+### 3. Penanganan Pelanggaran (Grace Period, Pengurangan Volume &amp; Sirene Keras)
+- **Pengurangan Volume di Bawah 80%:**
+  - Jika saat ujian berlangsung siswa menurunkan volume HP ke bawah **80%**, sistem **langsung menghitungnya sebagai pelanggaran**: volume otomatis dipaksa maksimal 100%, layar terkunci merah, dan **Sirene Alarm** langsung berbunyi sampai dibuka dengan **PIN Pengawas**.
 - Jika siswa mencoba menekan tombol kembali, membuka aplikasi lain, atau beralih jendela:
   1. Muncul hitung mundur **Grace Period 5 Detik**.
   2. Jika siswa kembali ke layar ujian dalam 5 detik, peringatan otomatis dibatalkan (mencegah diskualifikasi tidak sengaja akibat notifikasi baterai).

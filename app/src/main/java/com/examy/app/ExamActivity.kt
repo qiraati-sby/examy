@@ -1,11 +1,13 @@
 package com.examy.app
 
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.Button
@@ -33,7 +35,7 @@ class ExamActivity : AppCompatActivity() {
     private val volumeCheckRunnable = object : Runnable {
         override fun run() {
             checkVolumeRequirement()
-            volumeHandler.postDelayed(this, 2000L)
+            volumeHandler.postDelayed(this, 1000L)
         }
     }
 
@@ -47,6 +49,9 @@ class ExamActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityExamBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // Bind hardware volume keys to media stream so volume reduction is always monitored
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         examUrl = intent.getStringExtra(EXTRA_EXAM_URL) ?: ""
 
@@ -204,18 +209,32 @@ class ExamActivity : AppCompatActivity() {
         })
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            if (isViolationActive) {
+                // Prevent student from lowering or muting the violation siren
+                AlarmSoundManager.enforceMaxAlarmVolume(this)
+                return true
+            }
+            // Check shortly after system adjusts volume; < 80% triggers immediate violation + siren
+            volumeHandler.postDelayed({ checkVolumeRequirement() }, 150L)
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun checkVolumeRequirement() {
-        if (isViolationActive) return
+        if (isViolationActive) {
+            AlarmSoundManager.enforceMaxAlarmVolume(this)
+            return
+        }
 
         val pct = VolumeManager.getMediaVolumePercentage(this)
         if (pct < VolumeManager.MIN_VOLUME_PERCENT) {
-            binding.tvExamVolumeMessage.text =
-                "Volume saat ini: $pct%. Aplikasi Examy mewajibkan volume minimal 80% agar alarm keamanan selalu siap berfungsi!"
-            binding.overlayVolumeBlocked.visibility = View.VISIBLE
-        } else {
-            if (binding.overlayVolumeBlocked.visibility == View.VISIBLE) {
-                binding.overlayVolumeBlocked.visibility = View.GONE
-            }
+            triggerViolation(
+                "HP terkunci dan sirene alarm berbunyi karena volume HP diturunkan di bawah 80% ($pct%)! Panggil Pengawas Ruangan untuk membuka kunci."
+            )
+        } else if (binding.overlayVolumeBlocked.visibility == View.VISIBLE) {
+            binding.overlayVolumeBlocked.visibility = View.GONE
         }
     }
 
@@ -264,7 +283,9 @@ class ExamActivity : AppCompatActivity() {
 
             override fun onFinish() {
                 // Grace period expired without returning: Trigger Violation & Siren Alarm!
-                triggerViolation()
+                triggerViolation(
+                    "HP terkunci dan sirene alarm berbunyi karena meninggalkan layar ujian! Panggil Pengawas Ruangan untuk membuka kunci."
+                )
             }
         }.start()
     }
@@ -276,20 +297,24 @@ class ExamActivity : AppCompatActivity() {
     }
 
     /**
-     * Triggered when student commits a security violation (e.g. leaves app past grace period).
+     * Triggered when student commits a security violation (e.g. leaves app past grace period or drops volume < 80%).
      * Sounds a loud alarm siren and locks the screen.
      */
-    private fun triggerViolation() {
+    private fun triggerViolation(
+        reason: String = "HP terkunci dan sirene alarm berbunyi karena pelanggaran keamanan! Panggil Pengawas Ruangan untuk membuka kunci."
+    ) {
         if (isViolationActive) return
         isViolationActive = true
         isGracePeriodActive = false
         graceTimer?.cancel()
         binding.overlayGracePeriod.visibility = View.GONE
+        binding.overlayVolumeBlocked.visibility = View.GONE
 
         // 1. Play loud siren alarm and vibrate continuously!
         AlarmSoundManager.startAlarm(this)
 
-        // 2. Show red violation locked screen
+        // 2. Show red violation locked screen with violation reason
+        binding.tvViolationReason.text = reason
         binding.overlayViolationLocked.visibility = View.VISIBLE
         binding.tvViolationPinError.visibility = View.GONE
         binding.etProctorViolationPin.text.clear()
@@ -303,8 +328,11 @@ class ExamActivity : AppCompatActivity() {
         val inputPin = binding.etProctorViolationPin.text.toString().trim()
         if (SecurityManager.verifyProctorPin(this, inputPin, examConfig) ||
             SecurityManager.verifyExitPin(this, inputPin, examConfig)) {
-            // Correct Proctor or Exit PIN: silence alarm and unlock
+            // Correct Proctor or Exit PIN: silence alarm, ensure volume >= 80%, and unlock
             AlarmSoundManager.stopAlarm()
+            if (!VolumeManager.isVolumeSufficient(this)) {
+                VolumeManager.setVolumeToSufficientLevel(this)
+            }
             isViolationActive = false
             binding.overlayViolationLocked.visibility = View.GONE
             SecurityManager.applyImmersiveFullscreen(this)

@@ -16,21 +16,34 @@ object AlarmSoundManager {
     private var vibrator: Vibrator? = null
     private var isPlaying = false
 
-    @Synchronized
-    fun startAlarm(context: Context) {
-        if (isPlaying) return
-        isPlaying = true
-
+    /**
+     * Forces both alarm and media volume streams to maximum so violations cannot be muted.
+     */
+    fun enforceMaxAlarmVolume(context: Context) {
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (audioManager != null) {
-                // Ensure alarm and music volumes are set to maximum for violation alert
                 val maxAlarmVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
                 audioManager.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarmVol, 0)
 
                 val maxMusicVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusicVol, 0)
             }
+        } catch (_: Exception) {
+            // Ignore volume adjustment errors on restricted OEM devices
+        }
+    }
+
+    @Synchronized
+    fun startAlarm(context: Context) {
+        if (isPlaying) {
+            enforceMaxAlarmVolume(context)
+            return
+        }
+        isPlaying = true
+
+        try {
+            enforceMaxAlarmVolume(context)
 
             // Play uniform emergency siren from raw resources across all devices
             mediaPlayer = try {
